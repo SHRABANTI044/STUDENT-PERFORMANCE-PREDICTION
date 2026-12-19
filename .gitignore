@@ -2,9 +2,6 @@
 node_modules/
 .venv/
 
-# Build output
-dist/
-
 # Python cache
 __pycache__/
 *.py[cod]

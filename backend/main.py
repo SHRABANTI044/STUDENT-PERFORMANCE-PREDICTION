@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Annotated, Any, Callable, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 import psycopg
 from psycopg.errors import UniqueViolation
@@ -24,6 +25,7 @@ from sklearn.pipeline import Pipeline
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 DATASET_PATH = ROOT_DIR / "ml" / "student_performance_dataset_1000_synthetic.csv"
+FRONTEND_DIST_DIR = ROOT_DIR / "dist"
 SESSION_COOKIE_NAME = "scholaris_session"
 SESSION_LIFETIME = timedelta(days=7)
 PASSWORD_HASH_ITERATIONS = 600_000
@@ -422,10 +424,33 @@ def get_current_user(request: Request) -> AuthenticatedUser:
     return AuthenticatedUser(id=row["id"], name=row["name"], email=row["email"])
 
 
+def get_optional_user(request: Request) -> AuthenticatedUser | None:
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    if not token:
+        return None
+
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    now = datetime.now(timezone.utc)
+    with database_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT users.id, users.name, users.email
+            FROM auth_sessions
+            JOIN users ON users.id = auth_sessions.user_id
+            WHERE auth_sessions.token_hash = %s AND auth_sessions.expires_at > %s
+            """,
+            (token_hash, now),
+        ).fetchone()
+
+    if row is None:
+        return None
+    return AuthenticatedUser(id=row["id"], name=row["name"], email=row["email"])
+
+
 def save_prediction(
     student: StudentInput,
     result: PredictionOutput,
-    user_id: int,
+    user_id: int | None,
 ) -> PredictionDetail:
     student_reference = (student.student_reference or "").strip()
     prediction_date = datetime.now(timezone.utc)
@@ -687,35 +712,47 @@ def health(request: Request) -> dict[str, str]:
 def predict(
     student: StudentInput,
     request: Request,
-    user: AuthenticatedUser = Depends(get_current_user),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> PredictionDetail:
     predictor: TrainedPredictor = request.app.state.predictor
-    return save_prediction(student, predictor.predict(student), user.id)
+    return save_prediction(student, predictor.predict(student), user.id if user else None)
 
 
 @app.get("/api/history", response_model=list[PredictionHistoryItem])
 def prediction_history(
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
-    user: AuthenticatedUser = Depends(get_current_user),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> list[PredictionHistoryItem]:
     with database_connection() as connection:
-        rows = connection.execute(
-            "SELECT * FROM prediction_history WHERE user_id = %s ORDER BY id DESC LIMIT %s",
-            (user.id, limit),
-        ).fetchall()
+        if user is not None:
+            rows = connection.execute(
+                "SELECT * FROM prediction_history WHERE user_id = %s ORDER BY id DESC LIMIT %s",
+                (user.id, limit),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                "SELECT * FROM prediction_history WHERE user_id IS NULL ORDER BY id DESC LIMIT %s",
+                (limit,),
+            ).fetchall()
     return [history_item_from_row(row) for row in rows]
 
 
 @app.get("/api/history/{prediction_id}", response_model=PredictionDetail)
 def prediction_details(
     prediction_id: int,
-    user: AuthenticatedUser = Depends(get_current_user),
+    user: AuthenticatedUser | None = Depends(get_optional_user),
 ) -> PredictionDetail:
     with database_connection() as connection:
-        row = connection.execute(
-            "SELECT * FROM prediction_history WHERE id = %s AND user_id = %s",
-            (prediction_id, user.id),
-        ).fetchone()
+        if user is not None:
+            row = connection.execute(
+                "SELECT * FROM prediction_history WHERE id = %s AND user_id = %s",
+                (prediction_id, user.id),
+            ).fetchone()
+        else:
+            row = connection.execute(
+                "SELECT * FROM prediction_history WHERE id = %s AND user_id IS NULL",
+                (prediction_id,),
+            ).fetchone()
 
     if row is None:
         raise HTTPException(status_code=404, detail="Prediction history entry not found")
@@ -730,6 +767,36 @@ def prediction_details(
 
 @app.get("/api/analytics", response_model=PerformanceAnalytics)
 def performance_analytics(request: Request) -> PerformanceAnalytics:
-    get_current_user(request)
     predictor: TrainedPredictor = request.app.state.predictor
     return predictor.analytics
+
+
+def resolve_frontend_file(requested_path: str) -> Path | None:
+    if not FRONTEND_DIST_DIR.is_dir():
+        return None
+    dist_root = FRONTEND_DIST_DIR.resolve()
+    candidate = (dist_root / requested_path).resolve()
+    if candidate.is_file() and candidate.is_relative_to(dist_root):
+        return candidate
+    return None
+
+
+@app.get("/", include_in_schema=False)
+def serve_frontend_root():
+    index_file = resolve_frontend_file("index.html")
+    if index_file is None:
+        return {"status": "ready", "message": "API is running. Build the frontend with npm run build."}
+    return FileResponse(index_file)
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+def serve_frontend(full_path: str):
+    if full_path == "api" or full_path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="Not Found")
+    asset_file = resolve_frontend_file(full_path)
+    if asset_file is not None:
+        return FileResponse(asset_file)
+    index_file = resolve_frontend_file("index.html")
+    if index_file is None:
+        raise HTTPException(status_code=404, detail="Not Found")
+    return FileResponse(index_file)
